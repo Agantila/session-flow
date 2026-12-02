@@ -1,9 +1,19 @@
 # Roadmap & bekannte Grenzen
 
-Stand: v1.30.0 (2026-11-16). Reihenfolge = grobe Priorität, nichts davon ist
+Stand: v1.31.0 (2026-12-02). Reihenfolge = grobe Priorität, nichts davon ist
 zugesagt.
 
 ## Zuletzt umgesetzt (Referenz für Weiterentwicklung)
+
+- **Multi-Gateway-Scope + Dedupe** (v1.31.0, Plan:
+  `docs/plans/2026-12-02-multi-gateway-scope.md`): Die Pane liest Sessions
+  aller registrierten Connections (je Seite `connectionId`; gestempeltes
+  `connection_id`) und folgt per Default dem AKTIVEN Gateway des Fensters —
+  Filters ▸ Gateway bietet „Follow active gateway" / „Alle Gateways" /
+  Einzelauswahlen, Zeilen tragen ein Gateway-Badge. Öffnen und Mutationen
+  tragen das Gateway mit (Owner-Route bzw. `connectionId`). Fixes: doppelte
+  Pinned-Zeilen (rowKey las nur camelCase), Pinned+Gruppe-Doppelrender,
+  `limit`-Klemmung bei 100; Scope-abhängige Leerzustände/Gruppen.
 
 - **Status-Loader (Donut-Ring) ersetzt den Core-Status-Punkt** (v1.30.0, Plan:
   `docs/plans/2026-11-16-status-loader.md`): Die Status-Darstellung der
@@ -417,4 +427,5 @@ und docs/plans/2026-10-04-info-dichte-abstufung.md.
 | Tab-Selektor-Modus | `tabs.asTabSelector` blendet **jeden** Streifen mit Session-Tabs aus — auch gestapelte Tabs im Content-Bereich verlieren damit ihre eigene Leiste; bewusster Trade-off laut Anforderung. `tabs.openIntent` wird unter aktivem `tabs.asTabSelector` zentral auf `in-place` gezwungen (`effectiveOpenIntent()`, v1.24.0), die UI zeigt einen Hinweis und no-oppt das Segment. |
 | Filter-Leiste | Rein clientseitig, nicht persistiert; wirkt nur auf die bereits geladenen Sessions (`tabs.maxItems`), kein Server-Side-Search. „Aktiv" sortiert clientseitig nach letzter Aktivität (Bestand ohne Live-Signal: Startzeit). |
 | `session.list`-Payload | Liefert dem Plugin nur `id/title/preview/started_at/message_count/source` — Branch/`tool_call_count` fehlen (Modell + „zuletzt aktiv“ werden für Live-Sessions aus `session.active_list` nachgereicht). |
+| Gateways (v1.31.0) | Je Gateway wird nur das **Default-Profil** geladen (Zweitprofile bleiben außen vor). Umbenennen/Zweig/Terminal/„In Projekt verschieben" auf Fremd-Zeilen bleiben auf dem aktiven Gateway (Live-Runtime) und melden das per Toast; Öffnen/Archivieren/Löschen/Gelesen tragen das Gateway. |
 

@@ -225,6 +225,11 @@ und „Nicht gruppiert"-Bereich (`groups.showUngrouped`) — dieselben drei
 Optionen wie auf der Einstellungsseite, nur ohne dorthin wechseln zu müssen.
 Spiegelt Hermes Desktops Sidebar-Filter-Icon in Form und Platzierung.
 
+Seit v1.31.0 enthält das Menü zusätzlich **Filters ▸ Gateway**
+(`view.gatewayScope`, ab mehr als einer registrierten Connection):
+*Follow active gateway* (Default), *All gateways* sowie Einzelauswahlen
+(Custom) — siehe Filter-Parität unten.
+
 ### Filter-Parität (`view.*`)
 
 Seit v1.19.0 spiegelt die `view.*`-Settings-Gruppe 1:1 die Filter-/Sortier-
@@ -237,16 +242,21 @@ dieselben Keys, also reicht ein Setzen in der Einstellungsseite.
 | `view.ordering` | `'updated'\|'created'\|'status'\|'tokens'\|'cost'` | `'updated'` | Sortierung der Zeilen je Sektion. `updated` = letzte Aktivität, `created` = Startzeit, `status` = Busy-Rang, `tokens`/`cost` = REST-Aggregat (degradiert sauber, wenn REST-Door fehlt). |
 | `view.statusFilter` | `string[]` | `[]` | Multi-Select: `working`/`needs-input`/`unread`/`draft`/`idle`. Leer = alle Status. `working`+`needs-input` lesen aus dem Live-Map, `unread`/`draft` aus dem REST-Payload. |
 | `view.projectFilter` | `string[]` | `[]` | Multi-Select aus der Projektliste (echte Projekt-IDs + `__no_project__`). Leer = alle Projekte. |
+| `view.gatewayScope` | `'active' \| 'all' \| 'custom'` | `'active'` | Gateway-Scope der Liste (v1.31.0). `active` folgt dem aktiven Gateway des Fensters (live beim Wechsel); `all` zeigt alle registrierten Connections; `custom` nutzt `view.gatewayFilter`. Bestands-Setups mit gesetztem `gatewayFilter` ohne Scope gelten als `custom`. |
+| `view.gatewayFilter` | `string[]` | `[]` | Custom-Auswahl der Connection-IDs (nur bei `gatewayScope: 'custom'`). Leer = keine Einschränkung. |
+| `view.showGateway` | `bool` | `true` | Gateway-Badge pro Zeile — erscheint nur, wenn mehr als eine Connection registriert ist. |
 | `view.showArchived` | `bool` | `false` | Blendet den Archiv-Filter-Slot in der Toolbar ein (eigene Liste via REST `archived=only`, 60-s-TTL). |
 | `view.showTokens` | `bool` | `false` | Token-Badge (`Σ input+output`) pro Zeile. |
 | `view.showCost` | `bool` | `false` | Kosten-Badge (`estimated_cost_usd` / `actual_cost_usd`) pro Zeile. |
 | `view.showProfile` | `bool` | `false` | Profil-Badge (Hermes-Profile-Tag aus `/api/profiles/sessions`) pro Zeile. |
 
 Zusätzlich: „Alle einklappen/ausklappen" + „Alle als gelesen" (Bulk-PATCH
-`unread:false` via REST). Reihenfolge: zuerst `statusFilter`, dann
-`projectFilter`, dann `ordering`. Wird ein Filter aktiv und das Ergebnis ist
-leer, zeigt die Pane einen eigenen Leerzustand (`filterEmpty`/`filterEmptyHint`),
-nicht das allgemeine `empty`.
+`unread:false` via REST). Reihenfolge: zuerst der Gateway-Scope
+(`gatewayScope`/`gatewayFilter`), dann `statusFilter`, dann `projectFilter`,
+dann `ordering`. Wird ein Filter aktiv und das Ergebnis ist leer, zeigt die
+Pane einen eigenen Leerzustand (`filterEmpty`/`filterEmptyHint`), nicht das
+allgemeine `empty`. Liegt der Rest nur hinter dem Gateway-Scope, erscheint
+stattdessen `emptyOtherGateways` mit der Anzahl (v1.31.0).
 
 ### Projekt-Ordner-Gruppierung (`groups.autoMode: 'project'`)
 

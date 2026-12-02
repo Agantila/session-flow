@@ -3,6 +3,46 @@
 Alle nennenswerten Änderungen an diesem Plugin. Format lose angelehnt an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [1.31.0] — 2026-12-02
+
+### Added
+- **Multi-Gateway: Gateway-Filter + aktives-Gateway-Scope** — die Pane liest
+  Sessions jetzt von **allen registrierten Connections** (je Seite mit
+  `connectionId` über die REST-Bridge; Zeilen tragen gestempeltes
+  `connection_id`) statt nur vom Legacy-Primary-Backend. Neues Filter-Menü
+  **Filters ▸ Gateway** (ab mehr als einer registrierten Connection):
+  *Follow active gateway* (Default — folgt dem aktiven Gateway des Fensters
+  und zieht bei jedem Wechsel live nach), *All gateways* und
+  Einzelauswahlen (Custom). Jede Zeile trägt ein Gateway-Badge (abwählbar
+  unter Zeilen-Details). Öffnen, Archivieren, Löschen, Gelesen-Markieren und
+  der Pin-Spiegel tragen das Gateway mit — Fremd-Zeilen öffnen auf ihrem
+  eigenen Backend (`host.openSession` mit `route`), REST-Mutationen mit
+  `connectionId`. Der Catalog-Build bleibt SDK-only: Bridge-Teile sind
+  `#full`, der Catalog nutzt den SDK-Door `host.connections()` mit dem
+  RPC-Pfad — der Scope gilt dort identisch.
+- **Scope-abhängige Leerzustände & Gruppen** — liegt alles Sichtbare hinter
+  dem Gateway-Scope, zeigt die Pane einen Hinweis mit Anzahl
+  (`emptyOtherGateways`) statt einer leeren Fläche; manuelle Gruppen ohne
+  sichtbare Mitglieder werden ausgeblendet (beim Ziehen bleiben sie als
+  Drop-Ziel sichtbar), statt als leere Hüllen zu stehen.
+
+### Fixed
+- **Doppelte Pinned-Zeilen** — der Dedupe-Schlüssel (`rowKey`) las nur
+  `connectionId` (camelCase), der Pin-Spiegel liefert `connection_id`
+  (snake_case): der „verpasste"-Backfill hielt jede gepinnte Session für
+  fehlend und hängte sie bei **jedem** Refresh ein zweites Mal an (doppelt
+  gerenderte Pinned-Sektion). `rowKey()` liest jetzt beide Casings.
+- **Pinned + Gruppen-Zuordnung doppelt** — manuelle Gruppen-Direktitems
+  schlossen gepinnte Zeilen nicht aus (Projekt-Subitems taten es): eine
+  gepinnte UND zugeordnete Zeile rendete in Pinned UND in der Gruppe. Jetzt
+  gilt „Pinned gewinnt" auf allen Gruppierungspfaden.
+- **`limit` > 100 brach jede Gateway-Seite** — `/api/sessions` kappt
+  serverseitig bei 100 (FastAPI `le=100`); größere `maxItems`-Werte ließen
+  jede Seite mit 422 scheitern und die Pane still auf den RPC-Pfad
+  zurückfallen. Der Wert wird jetzt geklemmt.
+
+Plan: `docs/plans/2026-12-02-multi-gateway-scope.md`.
+
 ## [1.30.0] — 2026-11-16
 
 ### Added

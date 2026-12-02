@@ -78,6 +78,7 @@ const hostStub = {
     cwd: makeAtom('/tmp'),
     model: makeAtom('test/model'),
     profile: makeAtom('default'),
+    connectionId: makeAtom(''),
     gateway: $gatewayStub
   },
   request: async method => {
@@ -386,7 +387,7 @@ const EXPORT_NAMES = [
   'navStatusTone', 'refreshNavStatus', 'deriveForTheme', 'detectAppTheme', 'applyRows', 'activeRowColors',
   'effectiveOpenIntent', 'createGroup', 'updateGroup', 'deleteGroup', 'addProjectToGroup', 'removeProjectFromGroup',
   'groupsContainingProject', 'normalizeProjectIds', 'loadGroups', '$groupsState', 'activityFor', 'resetSettings',
-  '$settings', '$restMirror'
+  '$settings', '$restMirror', '$connections', 'resolveGatewayScope', 'effectiveGatewayFilter', 'rowKey'
 ]
 const presentExports = EXPORT_NAMES.filter(name =>
   new RegExp(`(?:^|\\n)(?:async\\s+)?(?:function|const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\b`).test(rewritten)
@@ -4211,6 +4212,104 @@ if (!IS_CATALOG) {
   }
 } else {
   console.log('ℹ v1.29.3-REST-Tests: im Catalog-Build übersprungen (kein REST-Door im SDK)')
+}
+
+// ── 36) v1.31.0 — Multi-Gateway: Scope-Modi, rowKey-Casing, Scope-Filter im Render
+// Deckt die Nutzer-Versprechen ab: (a) Default-Scope folgt dem aktiven Gateway,
+// (b) „Alle Gateways" zeigt beide, (c) Dedupe je (Gateway, Session) über beide
+// Feld-Casings — dazu das scope-abhängige Ausblenden leerer Gruppen und der
+// „andere Gateways"-Leerzustand.
+try {
+  // (a) resolveGatewayScope: Default 'active'; Alt-Array → 'custom'; explizit gewinnt.
+  check('v1.31.0 Scope: Default ist active', mod.resolveGatewayScope({}) === 'active')
+  check('v1.31.0 Scope: Alt-Filter-Array wird custom', mod.resolveGatewayScope({ gatewayFilter: ['a'] }) === 'custom')
+  check('v1.31.0 Scope: explizites all gewinnt', mod.resolveGatewayScope({ gatewayScope: 'all', gatewayFilter: ['a'] }) === 'all')
+
+  // (b) rowKey: beide Casings identisch; das Gateway bleibt Teil der Identität.
+  check(
+    'v1.31.0 rowKey: connectionId == connection_id',
+    mod.rowKey({ connectionId: 'local', id: 's1' }) === mod.rowKey({ connection_id: 'local', id: 's1' })
+  )
+  check(
+    'v1.31.0 rowKey: Gateway trennt die Identität',
+    mod.rowKey({ connectionId: 'a', id: 's1' }) !== mod.rowKey({ connectionId: 'b', id: 's1' })
+  )
+
+  // (c) effectiveGatewayFilter: folgt dem aktiven Gateway; all/custom/leer.
+  hostStub.state.connectionId.set('local')
+  mod.patchSettings('view', { gatewayScope: 'active', gatewayFilter: [] })
+  const effActive = mod.effectiveGatewayFilter()
+  check('v1.31.0 Filter: active → [aktives Gateway]', Array.isArray(effActive) && effActive.length === 1 && effActive[0] === 'local', JSON.stringify(effActive))
+  mod.patchSettings('view', { gatewayScope: 'all' })
+  check('v1.31.0 Filter: all → keine Einschränkung', mod.effectiveGatewayFilter() === null)
+  mod.patchSettings('view', { gatewayScope: 'custom', gatewayFilter: ['local', 'remote'] })
+  const effCustom = mod.effectiveGatewayFilter()
+  check('v1.31.0 Filter: custom → Liste', Array.isArray(effCustom) && effCustom.join(',') === 'local,remote', JSON.stringify(effCustom))
+  mod.patchSettings('view', { gatewayScope: 'custom', gatewayFilter: [] })
+  check('v1.31.0 Filter: leeres custom → keine Einschränkung', mod.effectiveGatewayFilter() === null)
+
+  // (d) Render: Scope blendet Fremd-Gateway-Zeilen aus; „all" zeigt beide;
+  //     eine Zuordnung auf ein Fremd-Gateway verschwindet mit ihrem Mitglied.
+  mod.$connections.set([
+    { id: 'local', label: 'This device', kind: 'local', primary: false },
+    { id: 'remote', label: 'Evaldo', kind: 'remote', primary: false }
+  ])
+  mod.$sessions.set([
+    { id: 'gw-loc-1', title: 'LOCAL SESSION', connectionId: 'local', source: 'desktop', startedAt: 3000, messageCount: 2, pinned: false, unread: false },
+    { id: 'gw-rem-1', title: 'REMOTE SESSION', connectionId: 'remote', source: 'desktop', startedAt: 2000, messageCount: 2, pinned: false, unread: false }
+  ])
+  mod.$groupsState.set({
+    groups: [{ id: 'g-remote', name: 'Remote-Gruppe', color: null, projectIds: [], createdAt: Date.now() }],
+    assign: { 'gw-rem-1': 'g-remote' },
+    collapsed: {}
+  })
+  mod.patchSettings('groups', { enabled: true, autoMode: 'off', showUngrouped: true })
+  mod.patchSettings('view', { gatewayScope: 'active', gatewayFilter: [], showGateway: true })
+
+  stub.__resetSlots()
+  globalThis.__SF__.tCalls.length = 0
+  const scopeOut = { el: [], text: [] }
+  walk(pane.render(), scopeOut)
+  const scopeTabs = scopeOut.el.filter(e => e.cls.includes('sf-tab')).length
+  const scopeText = scopeOut.text.join('\n')
+  check('v1.31.0 Render: aktiver Scope zeigt nur das eigene Gateway', scopeTabs === 1 && scopeText.includes('LOCAL SESSION') && !scopeText.includes('REMOTE SESSION'), `tabs=${scopeTabs}`)
+  const manualHeadsInScope = scopeOut.el.filter(e => e.cls.includes('sf-group-manual')).length
+  check('v1.31.0 Render: Fremd-Gruppe wird im Scope ausgeblendet', manualHeadsInScope === 0, `manualHeads=${manualHeadsInScope}`)
+
+  mod.patchSettings('view', { gatewayScope: 'all' })
+  stub.__resetSlots()
+  const allOut = { el: [], text: [] }
+  walk(pane.render(), allOut)
+  const allTabs = allOut.el.filter(e => e.cls.includes('sf-tab')).length
+  const allText = allOut.text.join('\n')
+  const allManualHeads = allOut.el.filter(e => e.cls.includes('sf-group-manual')).length
+  check('v1.31.0 Render: „Alle Gateways" zeigt beide', allTabs === 2 && allText.includes('REMOTE SESSION') && allManualHeads === 1, `tabs=${allTabs} manualHeads=${allManualHeads}`)
+
+  // (e) Leerzustand: alles hinter dem Scope → Hinweis mit Anzahl statt Fläche.
+  mod.$sessions.set([
+    { id: 'gw-rem-1', title: 'REMOTE SESSION', connectionId: 'remote', source: 'desktop', startedAt: 2000, messageCount: 2, pinned: false, unread: false }
+  ])
+  mod.$groupsState.set({ groups: [], assign: {}, collapsed: {} })
+  mod.patchSettings('view', { gatewayScope: 'active' })
+  stub.__resetSlots()
+  globalThis.__SF__.tCalls.length = 0
+  const emptyOut = { el: [], text: [] }
+  walk(pane.render(), emptyOut)
+  check(
+    'v1.31.0 Leerzustand: „andere Gateways"-Hinweis mit Anzahl',
+    globalThis.__SF__.tCalls.some(([k, n]) => k === 'emptyOtherGateways' && n === 1),
+    JSON.stringify(globalThis.__SF__.tCalls.filter(c => c[0] === 'emptyOtherGateways'))
+  )
+
+  // Aufräumen — Ausgangsfixture wiederherstellen.
+  mod.$connections.set([])
+  mod.$groupsState.set({ groups: [], assign: {}, collapsed: {} })
+  mod.patchSettings('groups', { enabled: false })
+  mod.patchSettings('view', { gatewayScope: 'active', gatewayFilter: [], showGateway: true })
+  hostStub.state.connectionId.set('')
+  mod.$sessions.set([])
+} catch (error) {
+  check('v1.31.0 Gateway-Tests durchgelaufen', false, error && (error.stack || error.message))
 }
 
 console.log(failed ? '\n=== FEHLGESCHLAGEN ===' : '\n=== RENDER-SMOKETEST BESTANDEN ===')
