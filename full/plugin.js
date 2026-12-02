@@ -116,7 +116,7 @@ const {
 } = SDK
 
 const ID = 'session-flow'
-const VERSION = '1.30.0'
+const VERSION = '1.31.0'
 const SETTINGS_KEY = 'settings.v1'
 const GROUPS_KEY = 'groups.v1'
 
@@ -279,10 +279,12 @@ const DEFAULT_SETTINGS = {
     ordering: 'updated', // 'updated' | 'created' | 'status' | 'tokens' | 'cost'
     statusFilter: [], // ['working','needs-input','unread','draft','idle'] — leer = alle
     projectFilter: [], // Projekt-IDs — leer = alle
+    gatewayFilter: [], // Custom-Auswahl der Connection-IDs (nur bei gatewayScope 'custom' aktiv; Default-Scope: aktives Gateway)
     showArchived: false, // Archiv-Anzeigemodus (eigener Tab in der Filterleiste)
     showTokens: false,
     showCost: false,
     showProfile: false,
+    showGateway: true, // Gateway-Badge je Zeile (nur bei >1 registrierten Gateway)
     dismissedAuto: [] // Auto-Projekt-IDs, die der Nutzer ausgeblendet hat
   },
   uiTabs: {
@@ -1928,12 +1930,13 @@ function refreshArchivedSessions() {
       }
 
       const limit = Math.max(10, Math.min(200, Number(readSetting('tabs', 'maxItems')) || 60))
-      const result = await bridge.api({
-        path: `/api/sessions?limit=${limit}&offset=0&archived=only&order=recent`,
-        timeoutMs: 10_000
-      })
-      const rows = (Array.isArray(result?.sessions) ? result.sessions : [])
-        .map(normalizeRow)
+      const merged = await fetchGatewaySessions(bridge, `limit=${Math.min(limit, 100)}&offset=0&archived=only&order=recent`)
+
+      if (!merged) {
+        throw new Error('archived sessions unavailable')
+      }
+
+      const rows = merged
         .filter(row => row.id && row.archived)
         .sort((a, b) => (b.lastActiveAt || b.startedAt) - (a.lastActiveAt || a.startedAt))
 
@@ -1978,6 +1981,7 @@ async function markAllSessionsRead(rows) {
         path: `/api/sessions/${encodeURIComponent(row.id)}`,
         method: 'PATCH',
         body: { unread: false },
+        ...(row.connectionId ? { connectionId: row.connectionId } : {}),
         timeoutMs: 8000
       })
       done += 1
@@ -3434,6 +3438,76 @@ async function openFreshSession(storedId) {
   })
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Open-Routing: Eine Zeile aus einem FREMDEN Gateway gehört auf ihr eigenes
+// Backend. `host.openSession` akzeptiert dafür eine `route`
+// ({connectionId, profile, targetProfile, mode}) — dieselbe Ownerspur, die
+// Bot-Mode und die native Sidebar benutzen. Zeilen des aktiven Gateways
+// bleiben beim bisherigen Pfad (kein unnötiger Workspace-Wechsel).
+// ─────────────────────────────────────────────────────────────────────────────
+
+let profileRoutesCache = null
+let profileRoutesFetchedAt = 0
+const PROFILE_ROUTES_TTL_MS = 60_000
+
+async function routeForRow(row) {
+  const connectionId = String(row?.connectionId || '').trim()
+
+  if (!connectionId || connectionId === activeConnectionId()) {
+    return null
+  }
+
+  const profile = String(row?.profile || '').trim() || 'default'
+
+  if (typeof host.profileRoutes === 'function' && (!profileRoutesCache || Date.now() - profileRoutesFetchedAt > PROFILE_ROUTES_TTL_MS)) {
+    try {
+      const routes = await host.profileRoutes()
+
+      if (Array.isArray(routes)) {
+        profileRoutesCache = routes
+        profileRoutesFetchedAt = Date.now()
+      }
+    } catch {
+      profileRoutesCache = profileRoutesCache || []
+    }
+  }
+
+  const match = Array.isArray(profileRoutesCache)
+    ? profileRoutesCache.find(route => route
+      && String(route.connectionId || '').trim() === connectionId
+      && String(route.profile || '').trim() === profile)
+    : null
+
+  if (match) {
+    return { ...match }
+  }
+
+  const connection = connectionForId(connectionId)
+
+  return {
+    connectionId,
+    profile,
+    targetProfile: profile,
+    mode: connection?.kind === 'local' ? 'local' : 'remote'
+  }
+}
+
+/** `host.openSession` mit Ownerspur für Zeilen fremder Gateways. */
+async function openRowWithRoute(row, intent, extra) {
+  const route = await routeForRow(row)
+  const options = { intent: intent || effectiveOpenIntent(), ...(extra || {}) }
+
+  if (route) {
+    options.route = route
+
+    if (String(row?.profile || '').trim()) {
+      options.profile = row.profile
+    }
+  }
+
+  return host.openSession(row.id, options)
+}
+
 /**
  * Effektiver Intent für `host.openSession` (v1.24.0).
  *
@@ -3561,8 +3635,10 @@ function applyGrid() {
   }
 }
 
-function normalizeRow(row) {
+function normalizeRow(row, connection) {
   const id = String(row?.id || '')
+  const connectionId = String(row?.connection_id || row?.connectionId || connection?.id || '').trim()
+
   return {
     id,
     title: String(row?.title || '').trim(),
@@ -3576,6 +3652,8 @@ function normalizeRow(row) {
     archived: Boolean(row?.archived),
     source: String(row?.source || '').trim(),
     profile: String(row?.profile || '').trim(),
+    connectionId,
+    connectionLabel: String(connection?.label || row?.connection_label || '').trim(),
     startedAt: Number(row?.started_at || 0) * 1000,
     lastActiveAt: Number(row?.last_active || row?.lastActive || 0) * 1000,
     messageCount: Number(row?.message_count || 0),
@@ -3584,6 +3662,208 @@ function normalizeRow(row) {
     live: Number(row?.live_message_count || 0)
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Multi-Gateway: Die Desktop-App verwaltet mehrere registrierte Connections.
+// Die REST-Bridge nimmt je Anfrage eine `connectionId` und stempelt
+// `connection_id` auf jede Session-Zeile — wir fragen deshalb je Gateway und
+// führen die Seiten zusammen (statt nur den Legacy-Primary-Backend zu lesen).
+// Ohne Registry (ältere Shell, ein Gateway) bleibt der alte Einzelpfad.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const $connections = atom([]) // [{ id, label, kind, primary }]
+// Fallback für ältere Shells ohne host.state.connectionId — der Scope zeigt dann alle.
+const $emptyConnection = atom('')
+let connectionsFetchedAt = 0
+let connectionsInFlight = null
+const CONNECTIONS_TTL_MS = 120_000
+
+/** Connection-ID der aktiven (Gateway, Profil)-Route des Fensters. */
+function activeConnectionId() {
+  try {
+    return String(host.state?.connectionId?.get?.() || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Registry-Liste (billig über den Preload-IPC; SDK-Fallback für ältere Shells). */
+async function loadConnections(force = false) {
+  const cached = $connections.get()
+
+  if (!force && cached.length && Date.now() - connectionsFetchedAt < CONNECTIONS_TTL_MS) {
+    return cached
+  }
+
+  if (connectionsInFlight) {
+    return connectionsInFlight
+  }
+
+  connectionsInFlight = (async () => {
+    try {
+      let raw = null
+
+      /* #full */
+      const bridge = globalThis.window?.hermesDesktop
+
+      if (bridge?.connections && typeof bridge.connections.list === 'function') {
+        const registry = await bridge.connections.list()
+        raw = Array.isArray(registry?.connections) ? registry.connections : null
+      }
+      /* #end */
+
+      if (!raw && typeof host.connections === 'function') {
+        raw = await host.connections()
+      }
+
+      const list = (Array.isArray(raw) ? raw : [])
+        .map(entry => ({
+          id: String(entry?.id || '').trim(),
+          label: String(entry?.label || entry?.name || entry?.id || '').trim(),
+          kind: String(entry?.kind || '').trim(),
+          primary: Boolean(entry?.primary)
+        }))
+        .filter(entry => entry.id)
+
+      if (list.length) {
+        $connections.set(list)
+        connectionsFetchedAt = Date.now()
+      }
+    } catch {
+      // Registry nicht lesbar — alter Stand bleibt; der Einzelpfad greift unten.
+    } finally {
+      connectionsInFlight = null
+    }
+
+    return $connections.get()
+  })()
+
+  return connectionsInFlight
+}
+
+function connectionForId(id) {
+  const key = String(id || '').trim()
+
+  return key ? $connections.get().find(entry => entry.id === key) || null : null
+}
+
+/** Anzeigename des Gateways einer Zeile (Badge/Tooltip). */
+function connectionLabelOf(row) {
+  return String(row?.connectionLabel || connectionForId(row?.connectionId)?.label || '').trim()
+}
+
+/** Aktiver Gateway-Scope-Modus: 'active' (Default) | 'all' | 'custom'. */
+function resolveGatewayScope(view) {
+  const explicit = String(view?.gatewayScope || '').trim()
+
+  if (explicit === 'active' || explicit === 'all' || explicit === 'custom') {
+    return explicit
+  }
+
+  // Bestandsinstallationen mit explizitem Filter-Array behalten ihr Custom-Verhalten.
+  return Array.isArray(view?.gatewayFilter) && view.gatewayFilter.length ? 'custom' : 'active'
+}
+
+/**
+ * Effektiver Gateway-Filter für die Anzeige: Liste von Connection-IDs oder
+ * null (= keine Einschränkung). Default ist der AKTIVE Gateway des Fensters;
+ * „Alle Gateways" und Custom-Auswahlen liegen hinter dem Gateway-Filter.
+ */
+function effectiveGatewayFilter() {
+  const view = $settings.get()?.view || {}
+  const scope = resolveGatewayScope(view)
+
+  if (scope === 'all') {
+    return null
+  }
+
+  if (scope === 'custom') {
+    const list = Array.isArray(view.gatewayFilter) ? view.gatewayFilter.filter(Boolean) : []
+
+    return list.length ? list : null
+  }
+
+  const activeId = activeConnectionId()
+
+  return activeId ? [activeId] : null
+}
+
+/** Dedupe-Schlüssel: Session-IDs gelten nur je Gateway. */
+function rowKey(row) {
+  return `${String(row?.connectionId || row?.connection_id || '')}\u0000${String(row?.id || '')}`
+}
+
+/* #full */
+
+/** Eine REST-Seite (ein Gateway) über die Bridge holen und normalisieren. */
+async function fetchGatewayPage(bridge, query, connection) {
+  const request = {
+    path: `/api/sessions?${query}`,
+    timeoutMs: 10_000
+  }
+
+  if (connection?.id) {
+    request.connectionId = connection.id
+  }
+
+  const result = await bridge.api(request)
+
+  return (Array.isArray(result?.sessions) ? result.sessions : []).map(row => normalizeRow(row, connection))
+}
+
+/** Vereinigt die Seiten mehrerer Gateways: dedupe je (Gateway, Session). */
+function mergeGatewayRows(pages) {
+  const rows = []
+  const seen = new Set()
+
+  for (const page of pages) {
+    for (const row of page || []) {
+      if (!row?.id) {
+        continue
+      }
+
+      const key = rowKey(row)
+
+      if (seen.has(key)) {
+        continue
+      }
+
+      seen.add(key)
+      rows.push(row)
+    }
+  }
+
+  return rows.sort((a, b) => (b.lastActiveAt || b.startedAt) - (a.lastActiveAt || a.startedAt))
+}
+
+/**
+ * Session-Liste über ALLE registrierten Gateways (eine Seite je Connection).
+ * null = keine Seite erfolgreich → der Aufrufer fällt auf den RPC-Pfad zurück.
+ */
+async function fetchGatewaySessions(bridge, query) {
+  const connections = await loadConnections()
+
+  if (!connections.length) {
+    return fetchGatewayPage(bridge, query, null)
+  }
+
+  const pages = await Promise.all(connections.map(async connection => {
+    try {
+      return await fetchGatewayPage(bridge, query, connection)
+    } catch {
+      // Ein totes Gateway darf die Liste der anderen nicht mitreißen.
+      return null
+    }
+  }))
+
+  if (pages.every(page => page === null)) {
+    return null
+  }
+
+  return mergeGatewayRows(pages)
+}
+
+/* #end */
 
 async function refreshSessions() {
   if (refreshInFlight) {
@@ -3599,6 +3879,10 @@ async function refreshSessions() {
 
     try {
       const limit = Math.max(10, Math.min(200, Number(readSetting('tabs', 'maxItems')) || 60))
+      // `/api/sessions` kappt `limit` serverseitig bei 100 (FastAPI le=100) —
+      // ein größerer Wert ließe JEDE Gateway-Seite mit 422 scheitern und die
+      // Liste stumm auf den RPC-Pfad zurückfallen. Darum hier klemmen.
+      const restLimit = Math.min(limit, 100)
       // REST-first: /api/sessions liefert die VOLLSTÄNDIGE Zeile (pinned,
       // unread, tokens, Kosten, last_active) — dieselbe Quelle, aus der die
       // Hermes-Sidebar ihre Status-/Kosten-Sortierung baut. Der dünne
@@ -3614,14 +3898,13 @@ async function refreshSessions() {
 
       if (bridge && typeof bridge.api === 'function') {
         try {
-          const result = await bridge.api({
-            path: `/api/sessions?limit=${limit}&offset=0&order=recent`,
-            timeoutMs: 10_000
-          })
-          const raw = Array.isArray(result?.sessions) ? result.sessions : []
-          rows = raw.map(normalizeRow).filter(row => row.id).sort((a, b) => (b.lastActiveAt || b.startedAt) - (a.lastActiveAt || a.startedAt))
-          usedRpc = false
-          $restMirror.set(true)
+          const merged = await fetchGatewaySessions(bridge, `limit=${restLimit}&offset=0&order=recent`)
+
+          if (merged) {
+            rows = merged.filter(row => row.id)
+            usedRpc = false
+            $restMirror.set(true)
+          }
         } catch {
           // Bridge-Fehler → RPC-Fallback unten (kein Crash, nur dünnere Daten).
         }
@@ -3631,19 +3914,20 @@ async function refreshSessions() {
       if (usedRpc) {
         const result = await host.request('session.list', { limit, include_hidden: false })
         const raw = Array.isArray(result?.sessions) ? result.sessions : Array.isArray(result) ? result : []
-        rows = raw.map(normalizeRow).filter(row => row.id).sort((a, b) => b.startedAt - a.startedAt)
+        const active = connectionForId(activeConnectionId())
+        rows = raw.map(row => normalizeRow(row, active)).filter(row => row.id).sort((a, b) => b.startedAt - a.startedAt)
       }
 
-      const pinned = new Set($pinnedRows.get().map(row => row.id))
-      rows = rows.map(row => ({ ...row, pinned: row.pinned || pinned.has(row.id) }))
+      const pinned = new Set($pinnedRows.get().map(rowKey))
+      rows = rows.map(row => ({ ...row, pinned: row.pinned || pinned.has(rowKey(row)) }))
 
       // Gepinnte Sessions, die das Seiten-Limit verpasst haben (alt und tief
       // unten), aus dem REST-/Pin-Spiegel ergänzen — ein Pin heißt „immer
       // erreichbar", genau wie in der Desktop-Sidebar (include_pinned-Backfill).
-      const seen = new Set(rows.map(row => row.id))
+      const seen = new Set(rows.map(rowKey))
       const missed = $pinnedRows.get()
-        .filter(row => !seen.has(row.id))
-        .map(normalizeRow)
+        .filter(row => !seen.has(rowKey(row)))
+        .map(raw => normalizeRow(raw, connectionForId(raw?.connection_id)))
         .map(row => ({ ...row, pinned: true }))
         .filter(row => row.id)
 
@@ -3703,13 +3987,57 @@ function refreshPinnedIds() {
         return
       }
 
-      // order=created&limit=1 hält die Seite minimal; der Endpoint verdrahtet
-      // include_pinned=True serverseitig fest und fügt ALLE gepinnten Rows
-      // wieder an — genau der Trick, den auch `hermes sessions pinned` nutzt.
-      const result = await bridge.api({ path: '/api/sessions?limit=1&offset=0&order=created', timeoutMs: 8000 })
-      const rows = (Array.isArray(result?.sessions) ? result.sessions : [])
-        .filter(row => row && row.pinned === true && row.id)
-        .map(row => ({ ...row, id: String(row.id) }))
+      const connections = await loadConnections()
+      const query = 'limit=1&offset=0&order=created'
+      const fetchPinnedPage = async connection => {
+        const request = { path: `/api/sessions?${query}`, timeoutMs: 8000 }
+
+        if (connection?.id) {
+          request.connectionId = connection.id
+        }
+
+        const result = await bridge.api(request)
+
+        return (Array.isArray(result?.sessions) ? result.sessions : [])
+          .filter(row => row && row.pinned === true && row.id)
+          .map(row => ({
+            ...row,
+            id: String(row.id),
+            connectionId: String(row.connection_id || connection?.id || '').trim(),
+            connection_id: String(row.connection_id || connection?.id || '').trim(),
+            ...(connection?.label ? { connection_label: connection.label } : {})
+          }))
+      }
+
+      const pages = connections.length
+        ? await Promise.all(connections.map(async connection => {
+            try {
+              return await fetchPinnedPage(connection)
+            } catch {
+              return null
+            }
+          }))
+        : [await fetchPinnedPage(null)]
+
+      if (pages.every(page => page === null)) {
+        throw new Error('pinned sessions unavailable')
+      }
+
+      const rows = []
+      const seen = new Set()
+
+      for (const page of pages) {
+        for (const row of page || []) {
+          const key = `${row.connection_id}\u0000${row.id}`
+
+          if (seen.has(key)) {
+            continue
+          }
+
+          seen.add(key)
+          rows.push(row)
+        }
+      }
 
       $pinnedRows.set(rows)
       pinnedSucceededAt = Date.now()
@@ -4623,10 +4951,15 @@ function buildSections() {
   // das Filtermenü der App (leerer Filter schränkt nicht ein).
   const statusFilter = Array.isArray(viewCfg.statusFilter) ? viewCfg.statusFilter : []
   const projectFilter = Array.isArray(viewCfg.projectFilter) ? viewCfg.projectFilter : []
+  const gatewayFilter = effectiveGatewayFilter() || []
   const dismissedAuto = new Set(Array.isArray(viewCfg.dismissedAuto) ? viewCfg.dismissedAuto : [])
 
   const filtered = rows.filter(row => {
     if (tabsCfg.hideCron && row.source === 'cron') {
+      return false
+    }
+
+    if (gatewayFilter.length && !gatewayFilter.includes(String(row.connectionId || ''))) {
       return false
     }
 
@@ -4705,6 +5038,12 @@ function buildSections() {
       //    (Sessions ohne Projekt — die Vorgänger-Semantik bleibt).
       const directItems = []
       for (const row of filtered) {
+        // Pinned bleibt in der Pinned-Sektion — dieselbe Regel wie subSections;
+        // sonst rendert eine gepinnte UND zugeordnete Zeile doppelt.
+        if (row.pinned) {
+          continue
+        }
+
         if (groupsState.assign[row.id] === group.id) {
           directItems.push(row)
           assigned.add(row.id)
@@ -5312,6 +5651,10 @@ const EN = {
   viewOptionsFilters: 'Filters',
   viewOptionsFilterStatus: 'Status',
   viewOptionsFilterProject: 'Project',
+  viewOptionsFilterGateway: 'Gateway',
+  viewOptionsGatewayActive: 'Follow active gateway',
+  viewOptionsGatewayAll: 'All gateways',
+  emptyOtherGateways: n => `${n} sessions on other gateways — switch to "All gateways" in Filters ▸ Gateway.`,
   viewOptionsRowMeta: 'Row details',
   viewOptionsActions: 'Actions',
   orderUpdated: 'Last activity',
@@ -5327,6 +5670,7 @@ const EN = {
   rowMetaTokens: 'Token count',
   rowMetaCost: 'Cost',
   rowMetaProfile: 'Profile',
+  rowMetaGateway: 'Gateway',
   actionCollapseAll: 'Collapse all',
   actionExpandAll: 'Expand all',
   actionMarkAllRead: 'Mark all as read',
@@ -5953,6 +6297,10 @@ const DE = {
   viewOptionsFilters: 'Filter',
   viewOptionsFilterStatus: 'Status',
   viewOptionsFilterProject: 'Projekt',
+  viewOptionsFilterGateway: 'Gateway',
+  viewOptionsGatewayActive: 'Aktivem Gateway folgen',
+  viewOptionsGatewayAll: 'Alle Gateways',
+  emptyOtherGateways: n => `${n} Sessions auf anderen Gateways — über Filter ▸ Gateway „Alle Gateways“ einblenden.`,
   viewOptionsRowMeta: 'Zeilen-Details',
   viewOptionsActions: 'Aktionen',
   orderUpdated: 'Letzte Aktivität',
@@ -5968,6 +6316,7 @@ const DE = {
   rowMetaTokens: 'Token-Anzahl',
   rowMetaCost: 'Kosten',
   rowMetaProfile: 'Profil',
+  rowMetaGateway: 'Gateway',
   actionCollapseAll: 'Alle einklappen',
   actionExpandAll: 'Alle ausklappen',
   actionMarkAllRead: 'Alle als gelesen markieren',
@@ -6560,6 +6909,9 @@ html[data-renderer-animations-paused] .sf-load-bar::after{animation-play-state:p
 
 /* Zeilen-Meta-Badges: Tokens/Kosten/Profil (rechte Meta-Spalte). */
 .sf-tab-tokens,.sf-tab-cost,.sf-tab-prof{font-size:10px;line-height:14px;color:var(--ui-text-quaternary);white-space:nowrap}
+/* Gateway-Badge (Multi-Connection): eigener Chip, damit er nicht mit dem
+   Profil-Badge verschmilzt; Name wird bei langen Labels gekürzt. */
+.sf-tab-gw{font-size:9.5px;line-height:13px;padding:0 4px;border-radius:4px;border:1px solid var(--ui-border-subtle,rgba(127,127,127,.28));color:var(--ui-text-tertiary);white-space:nowrap;max-width:92px;overflow:hidden;text-overflow:ellipsis;flex:0 0 auto}
 
 /* Projekt-Dialog: Ordner-Zeilen. */
 .sf-proj-folders{display:flex;flex-direction:column;gap:4px;margin-top:6px}
@@ -7682,7 +8034,7 @@ function createWheelController(ctx) {
     showHud(row, next, rows.length)
 
     try {
-      await host.openSession(row.id, { intent: effectiveOpenIntent() })
+      await openRowWithRoute(row, effectiveOpenIntent())
     } catch (error) {
       host.notifyError(error, CTX?.i18n?.t('errOpen') || 'Session konnte nicht geöffnet werden')
     }
@@ -8577,6 +8929,21 @@ function TabRow({ row, active, section, t, onOpen, onMore, groupsState, onAssign
     meta.push(jsx('span', { className: 'sf-tab-prof', key: 'prof', children: row.profile }))
   }
 
+  // Gateway-Badge: nur wenn mehr als ein Gateway registriert ist — bei einer
+  // einzelnen Connection wäre der Name der Maschine reines Rauschen.
+  const gatewayLabel = connectionLabelOf(row)
+
+  if (settings.view?.showGateway !== false && gatewayLabel && $connections.get().length > 1) {
+    meta.push(
+      jsx('span', {
+        className: 'sf-tab-gw',
+        key: 'gw',
+        title: `${t('rowMetaGateway')}: ${gatewayLabel}`,
+        children: gatewayLabel
+      })
+    )
+  }
+
   const ctx = tabsCfg.showContext ? ctxInfo[row.id] : null
   let ctxNode = null
 
@@ -8956,11 +9323,12 @@ async function moveSessionRow(row, project) {
  * bleibt der RPC. */
 async function setSessionArchivedRow(row, archived) {
   const profile = String(row?.profile || '').trim()
+  const connectionId = String(row?.connectionId || '').trim()
   /* #full */
   const bridge = globalThis.window?.hermesDesktop
 
   if (bridge && typeof bridge.api === 'function') {
-    const identity = mutationIdentity(await fetchMutationSnapshot(bridge, row.id, profile))
+    const identity = mutationIdentity(await fetchMutationSnapshot(bridge, row.id, profile, connectionId))
 
     await bridge.api({
       path: `/api/sessions/${encodeURIComponent(row.id)}${profile ? `?profile=${encodeURIComponent(profile)}` : ''}`,
@@ -8968,6 +9336,7 @@ async function setSessionArchivedRow(row, archived) {
       // App-Parität (setSessionArchived): Archivieren hebt den Pin auf.
       body: { archived, ...(archived ? { pinned: false } : {}), ...identity, ...(profile ? { profile } : {}) },
       ...(profile ? { profile } : {}),
+      ...(connectionId ? { connectionId } : {}),
       timeoutMs: 10_000
     })
     return
@@ -9064,13 +9433,14 @@ function randomRequestId() {
  * „client_upgrade_required: this app is out of sync … to edit sessions").
  * null = älterer Backend ohne Snapshot-Route → Basis-Write ohne Fence
  * (App-Parität, mutateSessionFenced MissingMutationSnapshotRoute-Zweig). */
-async function fetchMutationSnapshot(bridge, storedId, profile) {
+async function fetchMutationSnapshot(bridge, storedId, profile, connectionId) {
   const query = profile ? `?profile=${encodeURIComponent(profile)}` : ''
 
   try {
     return await bridge.api({
       path: `/api/sessions/${encodeURIComponent(storedId)}/mutation-snapshot${query}`,
       ...(profile ? { profile } : {}),
+      ...(connectionId ? { connectionId } : {}),
       timeoutMs: 10_000
     })
   } catch (error) {
@@ -9105,9 +9475,9 @@ function mutationIdentity(snapshot) {
  * DELETE ?request_id&expected_revision&expected_generation. 404 = Zeile
  * schon weg → Ziel erreicht; Busy/Konflikt → ein Retry mit frischem
  * Snapshot und NEUER request_id. */
-async function deleteSessionRowViaRest(bridge, storedId, profile) {
+async function deleteSessionRowViaRest(bridge, storedId, profile, connectionId) {
   const attempt = async () => {
-    const identity = mutationIdentity(await fetchMutationSnapshot(bridge, storedId, profile))
+    const identity = mutationIdentity(await fetchMutationSnapshot(bridge, storedId, profile, connectionId))
     const params = new URLSearchParams()
 
     if (profile) {
@@ -9123,6 +9493,7 @@ async function deleteSessionRowViaRest(bridge, storedId, profile) {
       path: `/api/sessions/${encodeURIComponent(storedId)}${query ? `?${query}` : ''}`,
       method: 'DELETE',
       ...(profile ? { profile } : {}),
+      ...(connectionId ? { connectionId } : {}),
       timeoutMs: 10_000
     })
   }
@@ -9191,6 +9562,7 @@ async function deleteSessionRowViaRpc(storedId, profile, runtimeId) {
 async function deleteSessionRow(row) {
   const storedId = String(row?.id || '').trim()
   const profile = String(row?.profile || '').trim()
+  const connectionId = String(row?.connectionId || '').trim()
 
   // Laufenden Turn zuerst abbrechen: `session.interrupt` ist ein Authority-
   // Verb und funktioniert auf neuen UND alten Backends (kein profile-Schlüssel
@@ -9217,7 +9589,7 @@ async function deleteSessionRow(row) {
   const bridge = globalThis.window?.hermesDesktop
 
   if (bridge && typeof bridge.api === 'function') {
-    await deleteSessionRowViaRest(bridge, storedId, profile)
+    await deleteSessionRowViaRest(bridge, storedId, profile, connectionId)
   } else {
     await deleteSessionRowViaRpc(storedId, profile, runtimeId)
   }
@@ -10197,11 +10569,15 @@ function SessionsPane() {
   // REST-Spiegel da? (steuert die Pinned-/Archiv-Subtabs, siehe quickFilter)
   const restMirror = useValue($restMirror)
 
+  // Aktiver Gateway des Fensters — Default-Scope der Liste (effectiveGatewayFilter).
+  const activeConnection = useValue(host.state?.connectionId || $emptyConnection)
+
   // buildSections liest außer rows/groups/settings auch den Projekt-Baum
   // ($projectsList) und den Live-/Aktivitäts-Status (Status-Buckets) — beides
   // muss in den Dependencies stehen, sonst reagiert die Gruppierung nicht auf
   // Baum- oder Live-Updates.
-  const sections = useMemo(() => buildSections(), [rows, groupsState, settings, projectsList, liveForSort, dragActive])
+  const sections = useMemo(() => buildSections(), [rows, groupsState, settings, projectsList, liveForSort, dragActive, activeConnection])
+
   const totalCount = sections.reduce((sum, section) => sum + section.items.length, 0)
   const maxVisible = Math.floor(clampNumber(settings.tabs.maxVisible, 0, 200, 0))
 
@@ -10209,10 +10585,18 @@ function SessionsPane() {
   // Vorschau + Schnellfilter (alle/angepinnt/aktiv). Rein clientseitig, nichts
   // wird persistiert — ein Pane-Reload setzt sie zurück, genau wie die App.
   const needle = filterText.trim().toLowerCase()
+  // Gateway-Scope: folgt standardmäßig dem AKTIVEN Gateway des Fensters;
+  // „Alle Gateways" und Custom-Auswahlen sind Modi hinter dem Gateway-Filter.
+  const gatewayFilter = useMemo(() => effectiveGatewayFilter() || [], [settings, activeConnection])
+  const matchesGateway = row => !gatewayFilter.length || gatewayFilter.includes(String(row?.connectionId || ''))
   // „Aktiv" filtert seit v1.17.1 nichts mehr heraus: Der Subtab zeigt ALLE
   // Sessions und ordnet sie absteigend nach der letzten Aktivität — aktive
   // Sessions stehen dadurch automatisch oben, inaktive folgen darunter.
   const matchesFilter = row => {
+    if (!matchesGateway(row)) {
+      return false
+    }
+
     if (!needle) {
       return true
     }
@@ -10222,7 +10606,32 @@ function SessionsPane() {
 
   // Suche UND der Aktiv-/Angepinnt-Modus gelten als aktive Filter (Zähler,
   // Leerzustand).
-  const filterActive = Boolean(needle) || filterMode === 'active' || filterMode === 'pinned'
+  // „Filter aktiv" = der Nutzer hat ÜBER den Default hinaus eingegrenzt.
+  // Der aktive Gateway-Scope ist der Default (zählt nicht), „Alle Gateways"
+  // ist weiter (zählt nicht) — nur eigene Custom-Auswahlen zählen als Filter.
+  const gatewayNarrowed = resolveGatewayScope(settings.view || {}) === 'custom' && gatewayFilter.length > 0
+  const filterActive = Boolean(needle) || filterMode === 'active' || filterMode === 'pinned' || gatewayNarrowed
+  // Manuelle Gruppen ohne sichtbare Sessions im aktuellen Scope ausblenden
+  // (z. B. Gruppen, deren Sessions auf einem anderen Gateway liegen) — sonst
+  // stehen leere Hüllen herum. Während eines Drags bleiben sie als Drop-Ziel
+  // sichtbar; Gruppen ganz ohne Zuordnungen behalten ihren Leer-Hinweis.
+  const assignedGroupIds = new Set(Object.values(groupsState?.assign || {}))
+  const keepSectionInScope = section => {
+    if (section.items.length > 0) {
+      return true
+    }
+
+    if (Array.isArray(section.subSections) && section.subSections.some(sub => (sub.items || []).length > 0)) {
+      return true
+    }
+
+    if (section.kind === 'manual') {
+      return dragActive || !assignedGroupIds.has(section.groupId)
+    }
+
+    return Boolean(section.isDropPlaceholder)
+  }
+
   const filteredSections = useMemo(() => {
     // Angepinnt-Modus (v1.24.0): NUR die Pinned-Sektion zeigen — die Zeilen
     // sind bereits der Pin-Spiegel, Suche greift wie überall. Ohne Treffer
@@ -10235,7 +10644,7 @@ function SessionsPane() {
     }
 
     if (!needle && filterMode !== 'active') {
-      return sections
+      return sections.filter(keepSectionInScope)
     }
 
     const activityNow = $activity.get()
@@ -10254,7 +10663,13 @@ function SessionsPane() {
       // auch ohne Items durchrutschen — sonst verschwindet die Drop-Area,
       // bevor der User sie überhaupt sehen konnte.
       .filter(section => section.items.length > 0 || section.isDropPlaceholder)
-  }, [sections, needle, filterMode, liveForSort])
+  }, [sections, needle, filterMode, liveForSort, gatewayFilter, dragActive])
+
+  // Zeilen, die aktuell NUR durch den Gateway-Scope ausgeblendet sind — speist
+  // den Leerzustand „andere Gateways haben Sessions" statt einer leeren Fläche.
+  const hiddenByGateway = gatewayFilter.length
+    ? rows.filter(row => row && row.connectionId && !gatewayFilter.includes(String(row.connectionId)) && !(settings.tabs.hideCron && row.source === 'cron')).length
+    : 0
 
   const activeMode = filterMode === 'active'
   const archivedMode = filterMode === 'archived'
@@ -10307,7 +10722,7 @@ function SessionsPane() {
 
     items.sort((a, b) => (b.busy ? 1 : 0) - (a.busy ? 1 : 0) || b.last - a.last)
     return items.map(entry => entry.row)
-  }, [rows, activeMode, needle, liveForSort, settings])
+  }, [rows, activeMode, needle, liveForSort, settings, gatewayFilter])
 
   // Ein kurzer "Gelandet"-Flash auf der Zeile zeigt deutlich, wo eine Session
   // nach einem Drag&Drop angekommen ist (Zuordnung/Projekt-Verschieben).
@@ -10373,9 +10788,7 @@ function SessionsPane() {
     haptic('tap')
 
     try {
-      void host
-        .openSession(row.id, { intent: intent || effectiveOpenIntent() })
-        .catch(err => host.notifyError(err, t('errOpen')))
+      void openRowWithRoute(row, intent || effectiveOpenIntent()).catch(err => host.notifyError(err, t('errOpen')))
     } catch (err) {
       host.notifyError(err, t('errOpen'))
     }
@@ -10896,14 +11309,29 @@ function SessionsPane() {
     { id: 'idle', label: t('statusIdle') }
   ]
   const viewCfg = settings.view || {}
+  const connectionsValue = useValue($connections)
   const statusFilter = Array.isArray(viewCfg.statusFilter) ? viewCfg.statusFilter : []
   const projectFilter = Array.isArray(viewCfg.projectFilter) ? viewCfg.projectFilter : []
+  const connectionChoices = (connectionsValue || []).map(connection => ({
+    id: connection.id,
+    label: connection.label || connection.id
+  }))
+  const gatewayScope = resolveGatewayScope(viewCfg)
 
   const toggleViewList = (key, id) => {
     const current = Array.isArray(viewCfg[key]) ? viewCfg[key] : []
     const next = current.includes(id) ? current.filter(entry => entry !== id) : [...current, id]
 
     patchSettings('view', { [key]: next })
+  }
+
+  // Gateway-Filter: eine Einzelauswahl schaltet in den Custom-Modus und
+  // toggelt die Connection-ID in der Liste.
+  const toggleScopedGateway = id => {
+    const current = Array.isArray(viewCfg.gatewayFilter) ? viewCfg.gatewayFilter.filter(Boolean) : []
+    const next = current.includes(id) ? current.filter(entry => entry !== id) : [...current, id]
+
+    patchSettings('view', { gatewayScope: 'custom', gatewayFilter: next })
   }
 
   // Projekt-Filter-Einträge: echte Projekte + „Kein Projekt" (wie die App
@@ -11015,6 +11443,44 @@ function SessionsPane() {
                           })
                         ]
                       : []),
+                    ...(connectionChoices.length > 1
+                      ? [
+                          jsxs(DropdownMenuSub, {
+                            key: 'sub-gateway',
+                            children: [
+                              jsx(DropdownMenuSubTrigger, { children: t('viewOptionsFilterGateway') }),
+                              jsx(DropdownMenuSubContent, {
+                                children: [
+                                  jsx(DropdownMenuCheckboxItem, {
+                                    checked: gatewayScope === 'active',
+                                    key: 'gw-scope-active',
+                                    onSelect: event => event?.preventDefault?.(),
+                                    onCheck: () => patchSettings('view', { gatewayScope: 'active' }),
+                                    children: t('viewOptionsGatewayActive')
+                                  }),
+                                  jsx(DropdownMenuCheckboxItem, {
+                                    checked: gatewayScope === 'all',
+                                    key: 'gw-scope-all',
+                                    onSelect: event => event?.preventDefault?.(),
+                                    onCheck: () => patchSettings('view', { gatewayScope: 'all' }),
+                                    children: t('viewOptionsGatewayAll')
+                                  }),
+                                  jsx(DropdownMenuSeparator, { key: 'gw-sep' }),
+                                  ...connectionChoices.map(choice =>
+                                    jsx(DropdownMenuCheckboxItem, {
+                                      checked: gatewayScope === 'custom' && gatewayFilter.includes(choice.id),
+                                      key: choice.id,
+                                      onSelect: event => event?.preventDefault?.(),
+                                      onCheck: () => toggleScopedGateway(choice.id),
+                                      children: choice.label
+                                    })
+                                  )
+                                ]
+                              })
+                            ]
+                          })
+                        ]
+                      : []),
                     jsxs(DropdownMenuSub, {
                       key: 'sub-meta',
                       children: [
@@ -11041,6 +11507,13 @@ function SessionsPane() {
                               onSelect: event => event?.preventDefault?.(),
                               onCheck: () => patchSettings('view', { showProfile: !viewCfg.showProfile }),
                               children: t('rowMetaProfile')
+                            }),
+                            jsx(DropdownMenuCheckboxItem, {
+                              checked: viewCfg.showGateway !== false,
+                              key: 'gw',
+                              onSelect: event => event?.preventDefault?.(),
+                              onCheck: () => patchSettings('view', { showGateway: viewCfg.showGateway === false }),
+                              children: t('rowMetaGateway')
                             })
                           ]
                         })
@@ -11268,7 +11741,7 @@ function SessionsPane() {
     }
 
     return archivedRows.filter(matchesFilter)
-  }, [archivedMode, archivedRows, needle])
+  }, [archivedMode, archivedRows, needle, gatewayFilter])
 
   const archivedList = jsx('div', {
     className: 'sf-list sf-list-flat',
@@ -11366,6 +11839,16 @@ function SessionsPane() {
     })
   } else if (activeMode) {
     body = flatList
+  } else if (!filterActive && filteredSections.length === 0 && hiddenByGateway > 0) {
+    // Alles Übrige liegt hinter dem Gateway-Scope — ehrlicher Hinweis statt
+    // leerer Fläche.
+    body = jsxs('div', {
+      className: 'sf-empty',
+      children: [
+        jsx('div', { className: 'sf-empty-title', children: t('empty') }),
+        jsx('div', { className: 'sf-empty-body', children: t('emptyOtherGateways', hiddenByGateway) })
+      ]
+    })
   } else if (filterActive && filteredSections.length === 0) {
     body = jsxs('div', {
       className: 'sf-empty',
